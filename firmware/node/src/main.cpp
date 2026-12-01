@@ -5,6 +5,7 @@
 
 #include "core/OtaReceiver.h"
 #include "core/RegistrationManager.h"
+#include "core/RelayController.h"
 #include "hal/HardwareFactory.h"
 
 #if defined(ESP32)
@@ -19,6 +20,9 @@ extern "C" bool verifyRollbackLater() {
 INodeTransport& transport = HardwareFactory::transport();
 INodeStorage& storage = HardwareFactory::storage();
 
+// Relays: restored from flash and switched by gateway commands
+RelayController relays(HardwareFactory::gpio(), storage);
+
 // Registration manager
 RegistrationManager registrationManager(transport, storage);
 
@@ -27,6 +31,10 @@ OtaReceiver otaReceiver(transport, registrationManager);
 
 void setup()
 {
+    // First, so the relays are back in their saved state before the slower
+    // start-up steps run.
+    relays.begin();
+
     Serial.begin(115200);
     delay(500);
 
@@ -34,6 +42,8 @@ void setup()
     Serial.println("SmartHome Node starting...");
     Serial.printf("Firmware %s (%s)\n", SH_FIRMWARE_VERSION, SH_FIRMWARE_TARGET);
     ShOtaRollback::begin(SH_FIRMWARE_VERSION);
+
+    registrationManager.setCommandHandler(RelayController::handleCommand, &relays);
 
     if (!registrationManager.begin())
     {

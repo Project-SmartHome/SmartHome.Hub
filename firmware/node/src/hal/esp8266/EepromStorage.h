@@ -14,4 +14,11 @@ public:
     bool save(
         const NodeConfiguration& config
     ) override;
+
+    bool loadRelayMask(uint16_t& mask) override;
+
+    bool saveRelayMask(uint16_t mask) override;
+
+private:
+    bool started = false;
 };

@@ -15,6 +15,7 @@
 #include <OtaRollback.h>
 
 #include "NodeOtaRelay.h"
+#include "RoomStateStore.h"
 
 // secrets.h is only present for local USB flashing. Its values are saved to
 // flash on boot (see DeviceSettings.h), so OTA images built in CI, which have
@@ -73,6 +74,18 @@ constexpr uint32_t MQTT_RETRY_MAX_MS = 60000;
 constexpr uint32_t PUBLISH_RETRY_MS = 15000;
 constexpr time_t VALID_CLOCK_EPOCH = 1700000000;
 
+constexpr uint8_t MAX_KNOWN_NODES = 16;
+constexpr uint8_t MAX_PENDING_COMMANDS = 24;
+// Nodes send a heartbeat every 30 s; three missed beats (plus a little slack)
+// and the node is reported offline.
+constexpr uint32_t NODE_OFFLINE_AFTER_MS = 95000;
+constexpr uint32_t NODE_CHECK_INTERVAL_MS = 5000;
+// A command is resent until the node acknowledges it. Nodes handle frames in
+// their loop, so a sync burst is paced rather than sent back to back.
+constexpr uint32_t COMMAND_RETRY_MS = 500;
+constexpr uint32_t COMMAND_SPACING_MS = 40;
+constexpr uint8_t COMMAND_MAX_ATTEMPTS = 6;
+
 struct PendingNode {
     bool used = false;
     bool subscribed = false;
@@ -82,6 +95,32 @@ struct PendingNode {
     char deviceId[37] = {};
     char requestId[40] = {};
     NodeFrame request{};
+};
+
+// A registered node the gateway has heard from. Rebuilt from heartbeats (each
+// carries the node's room), so it needs no storage of its own.
+struct KnownNode {
+    bool used = false;
+    bool online = false;
+    bool needsSync = false;       // push the saved button states on its next heartbeat
+    bool statusPending = false;   // publish its status to the cloud
+    bool restored = false;        // its saved states were just sent; tell the hub with the next status
+    bool roomSubscribed = false;
+    uint8_t mac[6] = {};
+    uint32_t lastSeenAt = 0;
+    char deviceId[37] = {};
+    char roomId[37] = {};
+    char firmwareVersion[16] = {};
+};
+
+// A relay command on its way to a node, resent until the node acknowledges it.
+struct PendingCommand {
+    bool used = false;
+    uint8_t node = 0;             // index into knownNodes
+    uint8_t pin = 0;
+    uint8_t value = 0;
+    uint8_t attempts = 0;
+    uint32_t lastSentAt = 0;
 };
 
 struct ReceivedPacket {
@@ -97,6 +136,14 @@ struct ReceivedOtaPacket {
 constexpr uint8_t OTA_QUEUE_SIZE = 4;
 
 PendingNode pendingNodes[MAX_PENDING_NODES];
+KnownNode knownNodes[MAX_KNOWN_NODES];
+PendingCommand pendingCommands[MAX_PENDING_COMMANDS];
+RoomStateStore roomStates;
+char deviceStatusTopic[128] = {};
+char roomTopicPrefix[128] = {};   // smarthome/<userId>/rooms/
+uint16_t commandSequence = 0;
+uint32_t lastCommandSentAt = 0;
+uint32_t lastNodeCheckAt = 0;
 ReceivedPacket receiveQueue[8];
 volatile uint8_t receiveHead = 0;
 volatile uint8_t receiveTail = 0;
@@ -234,7 +281,319 @@ bool publishRegistration(PendingNode& pending, const NodeFrame& request) {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Room buttons
+//
+// The dashboard publishes {"pin":<n>,"value":"on"|"off"} to
+//   smarthome/<userId>/rooms/<roomId>/commands
+// The gateway subscribes to that channel for every room it has a node in,
+// remembers the value, and forwards it to the node(s) of the room as a Command
+// frame. The node answers with a CommandAck. Whenever a node comes back online
+// the remembered values of its room are sent again, so it returns to the last
+// state the user chose.
+//
+// Heartbeats double as presence: each one marks the node online and is
+// published to smarthome/<userId>/device-status; a node that goes quiet is
+// published as offline.
+// ---------------------------------------------------------------------------
+
+KnownNode* findKnownByMac(const uint8_t* mac) {
+    for (KnownNode& node : knownNodes) {
+        if (node.used && memcmp(node.mac, mac, sizeof(node.mac)) == 0) return &node;
+    }
+    return nullptr;
+}
+
+int knownIndex(const KnownNode& node) {
+    return static_cast<int>(&node - knownNodes);
+}
+
+void sendCommandFrame(const KnownNode& node, uint8_t pin, uint8_t value) {
+    NodeFrame frame{};
+    frame.magic = SH_PROTOCOL_MAGIC;
+    frame.protocolVersion = SH_PROTOCOL_VERSION;
+    frame.messageType = static_cast<uint8_t>(MessageType::Command);
+    frame.sequence = ++commandSequence;
+    copyText(frame.deviceId, sizeof(frame.deviceId), node.deviceId);
+    copyText(frame.roomId, sizeof(frame.roomId), node.roomId);
+    frame.payloadLength = 2;
+    frame.payload[0] = pin;
+    frame.payload[1] = value;
+    if (!sendNodeFrame(node.mac, frame)) {
+        Serial.printf("[Command] ESP-NOW send failed for %s\n", node.deviceId);
+    }
+}
+
+// Queues a command for a node. A newer value for the same pin replaces the
+// one still waiting, so a quick on/off/on never delivers stale values.
+void enqueueCommand(const KnownNode& node, uint8_t pin, uint8_t value) {
+    const uint8_t index = static_cast<uint8_t>(knownIndex(node));
+    PendingCommand* slot = nullptr;
+    for (PendingCommand& command : pendingCommands) {
+        if (command.used && command.node == index && command.pin == pin) {
+            slot = &command;
+            break;
+        }
+        if (!command.used && slot == nullptr) slot = &command;
+    }
+    if (slot == nullptr) {
+        Serial.printf("[Command] Queue full; D%u for %s dropped (it is resent on the node's next restart)\n",
+                      pin, node.deviceId);
+        return;
+    }
+    slot->used = true;
+    slot->node = index;
+    slot->pin = pin;
+    slot->value = value;
+    slot->attempts = 0;
+    slot->lastSentAt = 0;
+}
+
+void syncNode(const KnownNode& node) {
+    uint8_t sent = 0;
+    roomStates.forRoom(node.roomId, [&](uint8_t pin, bool on) {
+        enqueueCommand(node, pin, on ? 1 : 0);
+        ++sent;
+    });
+    if (sent > 0) {
+        Serial.printf("[Command] Restoring %u button state(s) on %s\n", sent, node.deviceId);
+    }
+}
+
+// Sends at most one pending command per call, spaced out, and gives up on
+// commands the node never acknowledges (it is probably out of range; the
+// states are sent again when it next comes back).
+void serviceCommands() {
+    const uint32_t now = millis();
+    if (now - lastCommandSentAt < COMMAND_SPACING_MS) return;
+
+    for (PendingCommand& command : pendingCommands) {
+        if (!command.used) continue;
+        if (command.lastSentAt != 0 && now - command.lastSentAt < COMMAND_RETRY_MS) continue;
+
+        const KnownNode& node = knownNodes[command.node];
+        if (!node.used || command.attempts >= COMMAND_MAX_ATTEMPTS) {
+            Serial.printf("[Command] No acknowledgement from %s for D%u; giving up\n",
+                          node.deviceId, command.pin);
+            command.used = false;
+            continue;
+        }
+
+        sendCommandFrame(node, command.pin, command.value);
+        command.attempts++;
+        command.lastSentAt = now == 0 ? 1 : now;
+        lastCommandSentAt = now;
+        return;
+    }
+}
+
+void onCommandAck(const uint8_t* mac, const NodeFrame& frame) {
+    KnownNode* node = findKnownByMac(mac);
+    if (node == nullptr || frame.payloadLength < 3) return;
+
+    const uint8_t pin = frame.payload[0];
+    const bool ok = frame.payload[2] != 0;
+    const uint8_t index = static_cast<uint8_t>(knownIndex(*node));
+    for (PendingCommand& command : pendingCommands) {
+        if (command.used && command.node == index && command.pin == pin &&
+            command.value == frame.payload[1]) {
+            command.used = false;
+            break;
+        }
+    }
+    if (ok) {
+        Serial.printf("[Command] %s set D%u %s\n", node->deviceId, pin, frame.payload[1] ? "ON" : "OFF");
+    } else {
+        Serial.printf("[Command] %s has no D%u\n", node->deviceId, pin);
+    }
+}
+
+bool subscribeRoom(KnownNode& node) {
+    if (node.roomSubscribed) return true;
+    if (!userIdValid || !mqtt.connected() || node.roomId[0] == '\0') return false;
+    char topic[192];
+    snprintf(topic, sizeof(topic), "%s%s/commands", roomTopicPrefix, node.roomId);
+    node.roomSubscribed = mqtt.subscribe(topic, 0);
+    if (node.roomSubscribed) {
+        Serial.printf("[Ably] Listening on %s\n", topic);
+    } else {
+        Serial.printf("[Ably] Subscribe failed: %s\n", topic);
+    }
+    return node.roomSubscribed;
+}
+
+bool publishNodeStatus(const KnownNode& node) {
+    if (!mqtt.connected() || !userIdValid) return false;
+
+    JsonDocument document;
+    document["deviceId"] = node.deviceId;
+    document["status"] = node.online ? "online" : "offline";
+    document["roomId"] = node.roomId;
+    document["firmwareVersion"] = node.firmwareVersion;
+    document["gatewayId"] = gatewayId;
+    // Tells the hub the node has just (re)appeared, so it can send the room's
+    // latest button states in case the gateway missed any while it was down.
+    if (node.restored) document["restored"] = true;
+
+    char payload[256];
+    const size_t length = serializeJson(document, payload, sizeof(payload));
+    if (length == 0 || length >= sizeof(payload)) return false;
+    return mqtt.publish(deviceStatusTopic, reinterpret_cast<const uint8_t*>(payload), length, false);
+}
+
+// Called for every heartbeat: records the node, marks it online and, when it
+// has just (re)appeared, restores its relay states.
+void noteHeartbeat(const uint8_t* mac, const NodeFrame& frame) {
+    if (frame.roomId[0] == '\0' || frame.deviceId[0] == '\0') return;  // not registered yet
+
+    KnownNode* node = findKnownByMac(mac);
+    if (node == nullptr) {
+        for (KnownNode& candidate : knownNodes) {
+            if (!candidate.used) {
+                candidate = KnownNode{};
+                candidate.used = true;
+                memcpy(candidate.mac, mac, sizeof(candidate.mac));
+                node = &candidate;
+                break;
+            }
+        }
+    }
+    if (node == nullptr) {
+        Serial.println("[Nodes] Node table full; heartbeat ignored");
+        return;
+    }
+
+    if (strcmp(node->roomId, frame.roomId) != 0) {
+        copyText(node->roomId, sizeof(node->roomId), frame.roomId);
+        node->roomSubscribed = false;
+        node->needsSync = true;
+    }
+    copyText(node->deviceId, sizeof(node->deviceId), frame.deviceId);
+    copyText(node->firmwareVersion, sizeof(node->firmwareVersion), frame.firmwareVersion);
+
+    if (!node->online) {
+        Serial.printf("[Nodes] %s is online (room %s)\n", node->deviceId, node->roomId);
+        node->online = true;
+        node->needsSync = true;
+    }
+    node->lastSeenAt = millis();
+    node->statusPending = true;
+
+    if (node->needsSync) {
+        node->needsSync = false;
+        node->restored = true;
+        syncNode(*node);
+    }
+}
+
+// A node that sends Discovery has restarted or lost the gateway; its relays
+// may have been reset, so restore them on its next heartbeat.
+void noteNodeRestarted(const uint8_t* mac) {
+    if (KnownNode* node = findKnownByMac(mac)) node->needsSync = true;
+}
+
+void checkNodeTimeouts() {
+    const uint32_t now = millis();
+    if (now - lastNodeCheckAt < NODE_CHECK_INTERVAL_MS) return;
+    lastNodeCheckAt = now;
+
+    for (KnownNode& node : knownNodes) {
+        if (node.used && node.online && now - node.lastSeenAt > NODE_OFFLINE_AFTER_MS) {
+            node.online = false;
+            node.statusPending = true;
+            Serial.printf("[Nodes] %s is offline\n", node.deviceId);
+        }
+    }
+}
+
+// Runs while Ably is connected: publish statuses and listen on each room.
+void serviceCloudLinks() {
+    for (KnownNode& node : knownNodes) {
+        if (!node.used) continue;
+        subscribeRoom(node);
+        if (node.statusPending && publishNodeStatus(node)) {
+            node.statusPending = false;
+            node.restored = false;
+        }
+    }
+}
+
+// Saves one pin value of a room and passes it on to the room's nodes.
+void applyRoomValue(const char* roomId, JsonVariantConst pinValue, JsonVariantConst value) {
+    if (!pinValue.is<int>() || !value.is<const char*>()) {
+        Serial.printf("[Command] Ignoring command without pin/value for room %s\n", roomId);
+        return;
+    }
+    const int pin = pinValue.as<int>();
+    const char* text = value.as<const char*>();
+    const bool on = strcmp(text, "on") == 0;
+    if (pin < 0 || pin > 255 || (!on && strcmp(text, "off") != 0)) {
+        Serial.printf("[Command] Ignoring invalid command for room %s\n", roomId);
+        return;
+    }
+
+    Serial.printf("[Command] Room %s: D%d -> %s\n", roomId, pin, on ? "ON" : "OFF");
+    roomStates.set(roomId, static_cast<uint8_t>(pin), on);
+
+    bool delivered = false;
+    for (KnownNode& node : knownNodes) {
+        if (!node.used || strcmp(node.roomId, roomId) != 0) continue;
+        delivered = true;
+        // An offline node gets the saved value when it comes back.
+        if (node.online) enqueueCommand(node, static_cast<uint8_t>(pin), on ? 1 : 0);
+    }
+    if (!delivered) {
+        Serial.printf("[Command] No node known in room %s yet; saved for when one appears\n", roomId);
+    }
+}
+
+// topic: <root>/<userId>/rooms/<roomId>/commands
+bool handleRoomCommand(const char* rawTopic, const uint8_t* payload, unsigned int length) {
+    const size_t prefixLength = strlen(roomTopicPrefix);
+    if (prefixLength == 0) return false;
+
+    // Ably names channels with ':' where MQTT topics have '/'; accept either.
+    // Ids never contain either character (the hub and configureUser check).
+    char topicBuffer[192];
+    copyText(topicBuffer, sizeof(topicBuffer), rawTopic);
+    for (char* c = topicBuffer; *c != '\0'; ++c) {
+        if (*c == ':') *c = '/';
+    }
+    const char* topic = topicBuffer;
+    if (strncmp(topic, roomTopicPrefix, prefixLength) != 0) return false;
+
+    const char* room = topic + prefixLength;
+    const char* slash = strchr(room, '/');
+    if (slash == nullptr || strcmp(slash, "/commands") != 0) return true;  // ours, but not a command
+
+    char roomId[37] = {};
+    const size_t roomLength = static_cast<size_t>(slash - room);
+    if (roomLength == 0 || roomLength >= sizeof(roomId)) return true;
+    memcpy(roomId, room, roomLength);
+
+    JsonDocument document;
+    if (deserializeJson(document, payload, length)) {
+        Serial.printf("[Command] Ignoring malformed command for room %s\n", roomId);
+        return true;
+    }
+
+    // Either one command {"pin":3,"value":"on"} or a snapshot of the room
+    // {"states":[{"pin":3,"value":"on"},...]}. The dashboard sends a snapshot
+    // when it opens a room (the database is the source of truth) and the hub
+    // sends one when a node returns.
+    if (document["states"].is<JsonArray>()) {
+        for (JsonObjectConst state : document["states"].as<JsonArrayConst>()) {
+            applyRoomValue(roomId, state["pin"], state["value"]);
+        }
+        return true;
+    }
+    applyRoomValue(roomId, document["pin"], document["value"]);
+    return true;
+}
+
 void onCloudMessage(char* topic, byte* payload, unsigned int length) {
+    if (handleRoomCommand(topic, payload, length)) return;
+
     JsonDocument document;
     const DeserializationError error = deserializeJson(document, payload, length);
     if (error) {
@@ -301,6 +660,7 @@ void processNodeFrame(const uint8_t* mac, const NodeFrame& incomingFrame) {
                   mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 
     if (type == MessageType::Discovery) {
+        noteNodeRestarted(mac);
         NodeFrame hello{};
         hello.magic = SH_PROTOCOL_MAGIC;
         hello.protocolVersion = SH_PROTOCOL_VERSION;
@@ -331,6 +691,12 @@ void processNodeFrame(const uint8_t* mac, const NodeFrame& incomingFrame) {
         copyText(ack.deviceId, sizeof(ack.deviceId), frame.deviceId);
         sendNodeFrame(mac, ack);
         noteNodeFirmware(mac, frame);
+        noteHeartbeat(mac, frame);
+        return;
+    }
+
+    if (type == MessageType::CommandAck) {
+        onCommandAck(mac, frame);
         return;
     }
 
@@ -458,6 +824,11 @@ void connectMqtt() {
             subscribeForResponse(pending);
         }
     }
+    // Room channels and statuses are picked up again by serviceCloudLinks().
+    for (KnownNode& node : knownNodes) {
+        node.roomSubscribed = false;
+        if (node.used) node.statusPending = true;
+    }
 }
 
 // A user ID becomes one segment of an Ably channel name, so it must not be
@@ -483,6 +854,10 @@ void configureUser() {
     }
     snprintf(registrationRequestTopic, sizeof(registrationRequestTopic),
              "%s/%s/device-registration/requests", SH_TOPIC_ROOT, settings.userId);
+    snprintf(deviceStatusTopic, sizeof(deviceStatusTopic),
+             "%s/%s/device-status", SH_TOPIC_ROOT, settings.userId);
+    snprintf(roomTopicPrefix, sizeof(roomTopicPrefix),
+             "%s/%s/rooms/", SH_TOPIC_ROOT, settings.userId);
     Serial.printf("[Gateway] User %s; requests go to %s\n",
                   settings.userId, registrationRequestTopic);
 }
@@ -595,6 +970,7 @@ void setup() {
     nodeOta.begin(sendRawToNode);
     configureGatewayIdentity();
     configureUser();
+    roomStates.begin();
     Serial.printf("[Gateway] STA MAC %s, AP MAC %s\n",
                   WiFi.macAddress().c_str(), WiFi.softAPmacAddress().c_str());
 
@@ -625,6 +1001,12 @@ void loop() {
         nodeOta.onPacket(received.mac, received.packet);
     }
 
+    // Relay commands and node presence need only the radio, so they keep
+    // running (and a returning node is restored) through a Wi-Fi outage.
+    serviceCommands();
+    checkNodeTimeouts();
+    roomStates.loop();
+
     ShOtaRollback::loop(WiFi.status() == WL_CONNECTED);
 
     // Node transfers run from the cached image and need no internet, so they
@@ -638,6 +1020,7 @@ void loop() {
             wifiWasConnected = false;
             lastWifiAttemptAt = millis();  // give auto-reconnect the first 30 s
             for (PendingNode& pending : pendingNodes) pending.subscribed = false;
+            for (KnownNode& node : knownNodes) node.roomSubscribed = false;
         }
         retryWifiIfStuck();
         delay(nodeOta.busy() ? 1 : 10);
@@ -687,6 +1070,7 @@ void loop() {
     }
 
     mqtt.loop();
+    serviceCloudLinks();
     const uint32_t now = millis();
     for (PendingNode& pending : pendingNodes) {
         if (pending.used &&

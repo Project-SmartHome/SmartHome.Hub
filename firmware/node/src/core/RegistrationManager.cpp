@@ -179,9 +179,11 @@ void RegistrationManager::receiveCallback(
     const NodeFrame& frame
 ) {
     if (instance == nullptr || frame.payloadLength > SH_MAX_PAYLOAD) return;
-    instance->receivedFrame = frame;
-    instance->receivedMac = sender;
-    instance->frameReceived = true;
+    const uint8_t next = static_cast<uint8_t>((instance->rxHead + 1) % RX_QUEUE_SIZE);
+    if (next == instance->rxTail) return;  // full; the gateway resends commands
+    instance->rxFrames[instance->rxHead] = frame;
+    instance->rxMacs[instance->rxHead] = sender;
+    instance->rxHead = next;
 }
 
 void RegistrationManager::handleFrame(
@@ -228,6 +230,9 @@ void RegistrationManager::handleFrame(
 
         case MessageType::Registered:
             onRegistrationResponse("registered", frame.homeId, frame.roomId);
+            // Say hello right away so the dashboard shows the node online and
+            // the gateway learns its room, instead of waiting for the next beat.
+            sendHeartbeat();
             break;
 
         case MessageType::RegisterRejected:
@@ -236,6 +241,10 @@ void RegistrationManager::handleFrame(
 
         case MessageType::HeartbeatAck:
             Serial.println("[Registration] Heartbeat acknowledged");
+            break;
+
+        case MessageType::Command:
+            handleCommand(frame);
             break;
 
         case MessageType::ConfigUpdate:
@@ -295,6 +304,43 @@ void RegistrationManager::sendHeartbeat() {
     lastHeartbeatAt = millis();
 }
 
+// Command payload: [0] channel (the n of the dashboard's "D<n>"), [1] 1 = on,
+// 0 = off. Only a registered node that has found its gateway obeys, and the
+// reply goes back as a CommandAck (payload [0] channel, [1] value, [2] 1 = done,
+// 0 = no such channel) so the gateway can stop resending.
+void RegistrationManager::handleCommand(const NodeFrame& frame) {
+    if (!gatewayDiscovered || state != RegistrationState::Registered) return;
+    if (commandHandler == nullptr || frame.payloadLength < 2) return;
+
+    const uint8_t channel = frame.payload[0];
+    const bool on = frame.payload[1] != 0;
+    const bool ok = commandHandler(channel, on, commandContext);
+    sendCommandAck(frame, channel, on, ok);
+}
+
+void RegistrationManager::sendCommandAck(const NodeFrame& command, uint8_t channel, bool on, bool ok) {
+    NodeFrame frame{};
+    frame.magic = SH_PROTOCOL_MAGIC;
+    frame.protocolVersion = SH_PROTOCOL_VERSION;
+    frame.messageType = static_cast<uint8_t>(MessageType::CommandAck);
+    frame.sequence = command.sequence;
+    copyString(frame.deviceId, sizeof(frame.deviceId), config.deviceId);
+    copyString(frame.macAddress, sizeof(frame.macAddress), config.macAddress);
+    copyString(frame.firmwareVersion, sizeof(frame.firmwareVersion), config.firmwareVersion);
+    copyString(frame.homeId, sizeof(frame.homeId), config.homeId);
+    copyString(frame.roomId, sizeof(frame.roomId), config.roomId);
+    frame.payloadLength = 3;
+    frame.payload[0] = channel;
+    frame.payload[1] = on ? 1 : 0;
+    frame.payload[2] = ok ? 1 : 0;
+
+    // Broadcast, like every node-to-gateway frame (see sendToGateway). Not
+    // counted as awaiting a reply: the gateway does not answer an ack.
+    if (!transport.send(transport.getBroadcastAddress(), frame)) {
+        Serial.println("[Registration] Could not queue the command ack");
+    }
+}
+
 void RegistrationManager::sendToGateway(const NodeFrame& frame) {
     // Broadcast: the gateway reliably receives these, whereas unicast frames
     // to its MAC are never acknowledged. Other nodes ignore node-originated
@@ -349,10 +395,10 @@ void RegistrationManager::restartDiscovery() {
 void RegistrationManager::update() {
     transport.update();
 
-    if (frameReceived) {
-        const NodeFrame frame = receivedFrame;
-        const MacAddress mac = receivedMac;
-        frameReceived = false;
+    while (rxTail != rxHead) {
+        const NodeFrame frame = rxFrames[rxTail];
+        const MacAddress mac = rxMacs[rxTail];
+        rxTail = static_cast<uint8_t>((rxTail + 1) % RX_QUEUE_SIZE);
         handleFrame(mac, frame);
     }
 

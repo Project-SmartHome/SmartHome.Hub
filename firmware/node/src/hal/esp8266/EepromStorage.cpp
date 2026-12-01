@@ -8,6 +8,7 @@
 
 #define EEPROM_SIZE 256
 #define STORAGE_MAGIC 0x53484E31
+#define RELAY_MAGIC 0x53485231
 
 #pragma pack(push, 1)
 
@@ -18,6 +19,22 @@ struct StoredConfiguration {
 };
 
 #pragma pack(pop)
+
+// The relay states live right after the configuration record. Both records
+// share one flash sector, so a commit writes both; that is fine because the
+// relay record is only rewritten when a relay actually changes.
+#pragma pack(push, 1)
+
+struct StoredRelays {
+    uint32_t magic;
+    uint16_t mask;
+    uint32_t checksum;
+};
+
+#pragma pack(pop)
+
+static constexpr size_t RELAY_OFFSET = (sizeof(StoredConfiguration) + 3) & ~static_cast<size_t>(3);
+static_assert(RELAY_OFFSET + sizeof(StoredRelays) <= EEPROM_SIZE, "EEPROM block too small");
 
 static uint32_t calculateChecksum(
     const uint8_t* data,
@@ -34,8 +51,38 @@ static uint32_t calculateChecksum(
 }
 
 bool EepromStorage::begin() {
-    EEPROM.begin(EEPROM_SIZE);
+    if (!started) {
+        EEPROM.begin(EEPROM_SIZE);
+        started = true;
+    }
     return true;
+}
+
+bool EepromStorage::loadRelayMask(uint16_t& mask) {
+    StoredRelays stored{};
+    EEPROM.get(RELAY_OFFSET, stored);
+
+    if (stored.magic != RELAY_MAGIC ||
+        stored.checksum != calculateChecksum(
+            reinterpret_cast<const uint8_t*>(&stored),
+            offsetof(StoredRelays, checksum))) {
+        return false;
+    }
+
+    mask = stored.mask;
+    return true;
+}
+
+bool EepromStorage::saveRelayMask(uint16_t mask) {
+    StoredRelays stored{};
+    stored.magic = RELAY_MAGIC;
+    stored.mask = mask;
+    stored.checksum = calculateChecksum(
+        reinterpret_cast<const uint8_t*>(&stored),
+        offsetof(StoredRelays, checksum));
+
+    EEPROM.put(RELAY_OFFSET, stored);
+    return EEPROM.commit();
 }
 
 bool EepromStorage::load(

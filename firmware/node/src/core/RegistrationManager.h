@@ -26,6 +26,14 @@ public:
 
     RegistrationState getState() const;
 
+    // Called for each Command frame from the gateway: switch the channel and
+    // return whether it exists. The result is sent back as a CommandAck.
+    using CommandHandler = bool (*)(uint8_t channel, bool on, void* context);
+    void setCommandHandler(CommandHandler handler, void* context) {
+        commandHandler = handler;
+        commandContext = context;
+    }
+
     // Used by the OTA receiver: firmware is only accepted from the gateway
     // this node discovered, and OTA traffic counts as the gateway replying.
     bool hasGateway() const { return gatewayDiscovered; }
@@ -50,6 +58,8 @@ private:
     void sendDiscovery();
     void sendRegistrationRequest();
     void sendHeartbeat();
+    void handleCommand(const NodeFrame& frame);
+    void sendCommandAck(const NodeFrame& command, uint8_t channel, bool on, bool ok);
     void sendToGateway(const NodeFrame& frame);
     void fillIdentity(NodeFrame& frame) const;
     bool noteUnansweredSend();
@@ -72,9 +82,17 @@ private:
 
     NodeInfo nodeInfo{};
 
-    NodeFrame receivedFrame{};
-    MacAddress receivedMac{};
-    volatile bool frameReceived = false;
+    // Frames are queued by the radio callback and handled from update(). The
+    // gateway sends a node's restored relay states back to back, so a single
+    // slot would drop most of them.
+    static constexpr uint8_t RX_QUEUE_SIZE = 4;
+    NodeFrame rxFrames[RX_QUEUE_SIZE]{};
+    MacAddress rxMacs[RX_QUEUE_SIZE]{};
+    volatile uint8_t rxHead = 0;
+    volatile uint8_t rxTail = 0;
+
+    CommandHandler commandHandler = nullptr;
+    void* commandContext = nullptr;
 
     uint16_t sequence = 0;
     uint32_t lastDiscoveryAt = 0;

@@ -16,6 +16,11 @@ public:
         const NodeConfiguration& config
     ) override;
 
+    bool loadRelayMask(uint16_t& mask) override;
+
+    bool saveRelayMask(uint16_t mask) override;
+
 private:
     Preferences preferences;
+    bool started = false;
 };

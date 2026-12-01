@@ -18,7 +18,8 @@ enum class MessageType : uint8_t {
     Heartbeat = 8,
     HeartbeatAck = 9,
     Command = 10,
-    Telemetry = 11
+    Telemetry = 11,
+    CommandAck = 12
 };
 
 #pragma pack(push, 1)

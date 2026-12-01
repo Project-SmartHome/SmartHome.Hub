@@ -4,7 +4,24 @@
 #include <string.h>
 
 bool PreferencesStorage::begin() {
-    return preferences.begin("smarthome", false);
+    // Preferences::begin fails when called twice; the relay controller and the
+    // registration manager both start the storage.
+    if (!started) {
+        started = preferences.begin("smarthome", false);
+    }
+    return started;
+}
+
+bool PreferencesStorage::loadRelayMask(uint16_t& mask) {
+    if (!started || !preferences.isKey("relays")) {
+        return false;
+    }
+    mask = preferences.getUShort("relays", 0);
+    return true;
+}
+
+bool PreferencesStorage::saveRelayMask(uint16_t mask) {
+    return started && preferences.putUShort("relays", mask) == sizeof(uint16_t);
 }
 
 bool PreferencesStorage::load(
