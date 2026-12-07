@@ -57,8 +57,10 @@ number `n` of the button's `D<n>` pin. The gateway subscribes to this channel fo
 has a node in (it learns the room from the node's heartbeat), saves the value, and sends the
 node a `Command` frame (`payload[0]` = pin, `payload[1]` = 1/0). The node answers with a
 `CommandAck` (`payload[2]` = 0 if that pin is not wired) and the gateway resends every 500 ms
-until it arrives (6 attempts). The node maps `D<n>` to a GPIO in `node/src/core/RelayController.cpp`
-and refuses pins that are not listed there.
+until it arrives (6 attempts). The node maps `D<n>` to a relay output in `node/src/core/RelayController.cpp`
+(by default pin `n` of an MCP23017 I2C expander, see `node/I2C-RELAYS.md`) and refuses pins that are
+not listed there. It also answers `payload[2]` = 0 when the expander does not take the change, so
+a node whose expander is unplugged or unpowered does not report the relay as switched.
 
 The same channel also takes a snapshot of a whole room, which the gateway handles as one command per pin:
 

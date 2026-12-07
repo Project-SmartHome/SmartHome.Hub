@@ -13,7 +13,15 @@ namespace {
 constexpr uint8_t CHANNEL_COUNT = 16;
 constexpr int16_t NOT_WIRED = -1;
 
-#if defined(SH_NODE_ESP8266)
+#if !defined(SH_RELAY_DRIVER_GPIO)
+// MCP23017 over I2C: channel Dn is expander pin n (D0..D7 = GPA0..GPA7,
+// D8..D15 = GPB0..GPB7), so all 16 channels are wired and none of them is a
+// boot-strap or flash pin. The expander's own pins are what the table names.
+constexpr int16_t CHANNEL_PINS[CHANNEL_COUNT] = {
+    0, 1, 2, 3, 4, 5, 6, 7,           // D0..D7
+    8, 9, 10, 11, 12, 13, 14, 15,     // D8..D15
+};
+#elif defined(SH_NODE_ESP8266)
 // NodeMCU labels. D3 (GPIO0), D4 (GPIO2) and D8 (GPIO15) are boot-strap pins
 // and D9/D10 are the UART, so they are left out.
 constexpr int16_t CHANNEL_PINS[CHANNEL_COUNT] = {
@@ -40,6 +48,9 @@ constexpr int16_t CHANNEL_PINS[CHANNEL_COUNT] = {
 #error "Select SH_NODE_ESP8266 or SH_NODE_ESP32"
 #endif
 
+// How often update() re-sends the relay levels to the hardware.
+constexpr uint32_t REFRESH_INTERVAL_MS = 2000;
+
 inline PinLevel levelFor(bool on) {
     return (on != (SH_RELAY_ACTIVE_LOW != 0)) ? PinLevel::High : PinLevel::Low;
 }
@@ -55,6 +66,10 @@ RelayController::RelayController(INodeGpio& gpio, INodeStorage& storage)
 
 void RelayController::begin() {
     storage.begin();
+
+    // Opens the I2C bus when the relays sit behind an expander. A missing
+    // expander is logged there and retried by update().
+    gpio.begin();
 
     uint16_t saved = 0;
     if (storage.loadRelayMask(saved)) {
@@ -73,8 +88,20 @@ void RelayController::begin() {
     }
 }
 
-void RelayController::apply(uint8_t channel, bool on) {
+bool RelayController::apply(uint8_t channel, bool on) {
     gpio.write(static_cast<uint8_t>(CHANNEL_PINS[channel]), levelFor(on));
+    return gpio.healthy();
+}
+
+void RelayController::update() {
+    const uint32_t now = millis();
+    if (now - lastRefresh < REFRESH_INTERVAL_MS) return;
+    lastRefresh = now;
+
+    // Native pins hold their own level and this does nothing there. An
+    // expander can lose power or a write on a noisy bus, so the levels are
+    // sent again, which also restores the relays after the chip comes back.
+    gpio.refresh();
 }
 
 bool RelayController::set(uint8_t channel, bool on) {
@@ -87,16 +114,22 @@ bool RelayController::set(uint8_t channel, bool on) {
     if (current == on) {
         // Still drive the pin: it costs nothing and heals a pin that was
         // disturbed, e.g. by a brownout.
-        apply(channel, on);
-        return true;
+        return apply(channel, on);
     }
 
-    apply(channel, on);
+    if (!apply(channel, on)) {
+        // The change did not reach the hardware. Put the saved level back in
+        // the driver, so a later refresh() cannot switch the relay behind the
+        // back of the state that is saved and reported.
+        apply(channel, current);
+        Serial.printf("[Relay] D%u not switched: the relay driver does not answer\n", channel);
+        return false;
+    }
     mask = on ? (mask | (1U << channel)) : (mask & ~(1U << channel));
     if (!storage.saveRelayMask(mask)) {
         Serial.println("[Relay] Could not save the relay state");
     }
-    Serial.printf("[Relay] D%u (GPIO %d) -> %s\n", channel, CHANNEL_PINS[channel], on ? "ON" : "OFF");
+    Serial.printf("[Relay] D%u (pin %d) -> %s\n", channel, CHANNEL_PINS[channel], on ? "ON" : "OFF");
     return true;
 }
 

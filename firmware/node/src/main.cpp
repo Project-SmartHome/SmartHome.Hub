@@ -54,6 +54,7 @@ void setup()
 
 void loop()
 {
+    relays.update();
     otaReceiver.update();
 
     // Registration traffic (and its channel scanning) would disrupt a
